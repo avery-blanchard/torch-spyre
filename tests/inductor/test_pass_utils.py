@@ -35,6 +35,7 @@ from torch_spyre._C import ElementArrangement, SpyreTensorLayout, get_device_dty
 import torch_spyre._inductor.pass_utils as pass_utils
 import torch_spyre._inductor.views as views
 from torch_spyre._inductor.views import align_tensors
+from torch_spyre._inductor.pass_utils import qfp8wt_layout
 from torch_spyre._inductor.propagate_layouts import PropArg
 from torch_spyre._inductor.patches import _unique_operation_names
 from torch_spyre._inductor.pass_utils import (
@@ -901,16 +902,9 @@ def test_stick_dims_ignores_size_one_dim_below_stick_size():
 
 
 def _qfp8wt_layout(k, n):
-    # Hand-built 2D-stick layout of a row-major [K, N] fp8 weight: device
-    # [N/64, K/2, 64, 2]; the 64-wide dim walks N (stride 1), the 2-wide dim K
-    # (stride N). The 2D stick is the last two device dims.
-    return SpyreTensorLayout(
-        [n // 64, k // 2, 64, 2],
-        [64, 2 * n, 1, n],
-        get_device_dtype(torch.float8_e4m3fn),
-        {(0, 2): n, (1, 3): k},
-        ElementArrangement.QFP8WT,
-    )
+    # The production QFP8WT layout: device [N/64, K/2, 64, 2], the DCI order that
+    # spyre_mem.cpp expands. The stick is the 64-wide N dim and the 2-wide K dim.
+    return qfp8wt_layout([k, n], [n, 1], torch.float8_e4m3fn)
 
 
 def test_stick_dims_returns_both_dims_of_qfp8wt_stick():
@@ -1133,6 +1127,32 @@ def test_stick_dims_from_size_agrees_with_cpp_device_size(shape, dtype):
 
 
 # ---------------------------------------------------------------------------
+# qfp8wt_layout argument checks
+# ---------------------------------------------------------------------------
+
+
+def test_qfp8wt_layout_rejects_rank_one():
+    with pytest.raises(pass_utils.Unsupported, match="rank >= 2"):
+        qfp8wt_layout([64], [1], torch.float8_e4m3fn)
+
+
+@pytest.mark.parametrize("k, n", [(3, 128), (256, 100)])
+def test_qfp8wt_layout_rejects_unaligned_k_or_n(k, n):
+    with pytest.raises(pass_utils.Unsupported, match="multiple of"):
+        qfp8wt_layout([k, n], [n, 1], torch.float8_e4m3fn)
+
+
+def test_qfp8wt_layout_rejects_non_contiguous_n():
+    with pytest.raises(pass_utils.Unsupported, match="contiguous N"):
+        qfp8wt_layout([256, 128], [1, 256], torch.float8_e4m3fn)
+
+
+def test_qfp8wt_layout_rejects_k_and_n_on_same_dim():
+    with pytest.raises(ValueError, match="same host dim"):
+        qfp8wt_layout([256, 128], [128, 1], torch.float8_e4m3fn, k_dim=-1)
+
+
+# ---------------------------------------------------------------------------
 # stick_compatible
 # ---------------------------------------------------------------------------
 
@@ -1145,6 +1165,33 @@ def _fp16_stl():
     return SpyreTensorLayout([4, 64], [64, 1], torch.float16, [0, 1])
 
 
+def test_stick_compatible_pointwise_identical_sticks():
+    stl = _fp16_stl()
+    dc = [_ZERO, _m, _n]
+    assert pass_utils.stick_compatible([dc, dc], [stl, stl], rule="pointwise")
+
+
+def test_stick_compatible_pointwise_different_stick_vars():
+    stl = _fp16_stl()
+    assert not pass_utils.stick_compatible(
+        [[_ZERO, _m, _n], [_ZERO, _n, _m]],
+        [stl, stl],
+        rule="pointwise",
+    )
+
+
+def test_stick_compatible_pointwise_stick_var_in_residue_of_constant_stick():
+    # A tensor with a constant stick cannot take the stick variable on an outer
+    # dim: the other tensor's stick var n would index its rows.
+    stl = _fp16_stl()
+    assert not pass_utils.stick_compatible(
+        [[_ZERO, _m, _n], [_ZERO, _n, _ZERO]], [stl, stl], rule="pointwise"
+    )
+    assert pass_utils.stick_compatible(
+        [[_ZERO, _m, _n], [_ZERO, _m, _ZERO]], [stl, stl], rule="pointwise"
+    )
+
+
 def test_stick_compatible_no_rule_only_counts_stick_vars():
     stl = _fp16_stl()
     # Two different stick vars across single-stick tensors exceed one variable.
@@ -1155,7 +1202,7 @@ def test_stick_compatible_no_rule_only_counts_stick_vars():
 
 
 def test_stick_compatible_no_rule_stick_var_may_not_index_other_rows():
-    # The original disjointness rule: tensor 1's stick var n
+    # The original rule, kept for callers with no op rule: tensor 1's stick var n
     # indexes tensor 0's rows, so the two cannot share a stick.
     stl = _fp16_stl()
     assert not pass_utils.stick_compatible(
@@ -1165,19 +1212,46 @@ def test_stick_compatible_no_rule_stick_var_may_not_index_other_rows():
     assert pass_utils.stick_compatible([[_ZERO, _m, _n], [_ZERO, _m, _n]], [stl, stl])
 
 
-def test_stick_compatible_allows_one_variable_per_stick_dim():
-    # A two-dim stick [.., 64, 2] has two stick variables; together with a
-    # single-stick tensor the count stays within the largest stick-dim count.
+def test_stick_compatible_bmm_nests_fp16_sticks():
+    # out[m, n] = x[m, k] @ w[k, n] with fp16 operands: the weight's N stick
+    # contains the output's N stick. arg_1's stick var k may not index arg_0's rows.
+    stl = _fp16_stl()
+    assert pass_utils.stick_compatible(
+        [[_ZERO, _m, _n], [_ZERO, _ZERO, _n]], [stl, stl], rule="bmm"
+    )
+    assert not pass_utils.stick_compatible(
+        [[_ZERO, _k, _n], [_ZERO, _ZERO, _k]], [stl, stl], rule="bmm"
+    )
+
+
+def test_stick_rule_is_generic_check_for_qfp8wt():
+    # A QFP8WT stick has two variables, which the bmm and pointwise rules do not
+    # model, so _stick_rule gives no rule for it: only the generic checks run.
     fp16 = _fp16_stl()
     w_stl = _qfp8wt_layout(256, 128)
-    assert pass_utils.stick_compatible(
-        [[_ZERO, _m, _k], [_ZERO, _ZERO, _n, _k]], [fp16, w_stl]
-    )
-    # Three distinct stick variables exceed the two stick dims.
-    assert not pass_utils.stick_compatible(
-        [[_ZERO, _m, _k], [_ZERO, _ZERO, _n, _m]], [fp16, w_stl]
-    )
-    # The disjointness check still applies: k may not index x's rows.
-    assert not pass_utils.stick_compatible(
-        [[_ZERO, _k, _n], [_ZERO, _ZERO, _n, _k]], [fp16, w_stl]
-    )
+    dcs = [[_ZERO, _m, _k], [_ZERO, _ZERO, _n, _k]]
+    assert pass_utils.stick_compatible(dcs, [fp16, w_stl], rule=None)
+    # The generic disjointness check still applies: k may not index x's rows.
+    bad = [[_ZERO, _k, _n], [_ZERO, _ZERO, _n, _k]]
+    assert not pass_utils.stick_compatible(bad, [fp16, w_stl], rule=None)
+    assert pass_utils._stick_rule(None, fp16, fp16) is None
+    # Any non-matmul op (not a ComputedBuffer reduction) takes the pointwise rule.
+    assert pass_utils._stick_rule(object(), fp16, fp16) == "pointwise"
+    assert pass_utils._stick_rule(object(), fp16, w_stl) is None
+
+
+# ---------------------------------------------------------------------------
+# QFP8WT producer: the input stick must carry N
+# ---------------------------------------------------------------------------
+
+
+def test_qfp8wt_producer_input_is_n():
+    in_stl = _fp16_stl()
+    out_stl = _qfp8wt_layout(256, 128)
+    out_idc = [_ZERO, _ZERO, _n, _k]
+    check = pass_utils._qfp8wt_producer_input_is_n
+    assert check([_ZERO, _m, _n], out_idc, in_stl, out_stl) is True
+    # The input's stick carries K, not N.
+    assert check([_ZERO, _m, _k], out_idc, in_stl, out_stl) is False
+    # A constant input stick carries nothing: no restickify is feasible.
+    assert check([_ZERO, _m, _ZERO], out_idc, in_stl, out_stl) is None

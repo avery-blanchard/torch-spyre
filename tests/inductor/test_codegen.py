@@ -238,6 +238,25 @@ class TestSpyreConfig(InductorTestCase):
             )
         self.assertIn("symbolic stick dim", str(cm.exception))
 
+    def test_iteration_extent_is_one_does_not_resolve_symbols(self):
+        """A symbolic extent is never treated as 1, and needs no active graph."""
+        s0 = sympy.Symbol("s0", integer=True, positive=True)
+        x, y = sympy.symbols("x y")
+        symbol_mapping = {x: sympy.Symbol("z0"), y: sympy.Symbol("z1")}
+        op_spec = SimpleNamespace(
+            iteration_space={x: (sympy.Integer(1), 1), y: (s0, 1)}
+        )
+        self.assertTrue(
+            superdsc._iteration_extent_is_one(
+                op_spec, symbol_mapping, symbol_mapping[x]
+            )
+        )
+        self.assertFalse(
+            superdsc._iteration_extent_is_one(
+                op_spec, symbol_mapping, symbol_mapping[y]
+            )
+        )
+
     def test_inplace_op_run_call_deduplicates_args(self):
         """An inplace op (x *= 2) must not pass the same tensor twice to .run().
 

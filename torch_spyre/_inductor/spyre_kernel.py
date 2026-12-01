@@ -2198,6 +2198,8 @@ def _restickify_restore_elided_dim(op_spec) -> None:
     in_arg, out_arg = op_spec.args[0], op_spec.args[1]
 
     def _stick_sym(arg):
+        # Restickify only takes STANDARD layouts (compute_restickify_needed
+        # rejects the rest), so the stick is the last device dim.
         syms = tuple(arg.device_coordinates[-1].free_symbols)
         assert len(syms) <= 1, f"expected 0 or 1 free symbols, got {len(syms)}"
         return syms[0] if syms else None
@@ -2316,6 +2318,13 @@ def _has_staggered_ea(op_spec: OpSpec) -> bool:
     """
     if not op_spec.args:
         return False
+    if any(
+        arg.element_arrangement == ElementArrangement.QFP8WT for arg in op_spec.args
+    ):
+        # A QFP8WT conversion is a quantization with its own 2D stick, not a
+        # stagger: its last device dim is K's 2, so the eps comparison below would
+        # invent a typecast for quantize and dequantize.
+        return False
     in_arg, out_arg = op_spec.args[0], op_spec.args[-1]
     in_eps = _arg_eps(in_arg)
     out_eps = _arg_eps(out_arg)
@@ -2328,9 +2337,9 @@ def _has_staggered_ea(op_spec: OpSpec) -> bool:
 def _arg_eps(arg: TensorArg) -> int:
     """Elements per stick of ``arg``'s layout.
 
-    A multi-dim stick (such as ``[.., 64, 2]``) spans several device dims, so its
-    element count is their product, not the last device dim. A single-dim stick
-    is its last device dim.
+    A multi-dim stick (QFP8WT's [K/2, 64]) spans several device dims, so its
+    element count is their product, not the last device dim (K's 2).  A
+    single-dim stick is its last device dim.
     """
     dims = stick_dims_from_size(arg.device_size, arg.device_dtype.elems_per_stick())
     if len(dims) > 1:
