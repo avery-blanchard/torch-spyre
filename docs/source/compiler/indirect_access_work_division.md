@@ -180,34 +180,30 @@ reference.
 This is gated on the [uniqueness condition](#the-scatter-only-correctness-condition-index-uniqueness):
 `indirect_store_entry_syms` returns dims only for overwrite scatters.
 
-### 3. Keep a partial-last-stick entry dim on one core
+### 3. Split the entry dim on its logical count, below a stick
 
 Enabling the index-entry split (fixes #1–2) exposes a second hazard when the
 entry count is **not a whole multiple of the index stick** (32 int32 entries per
-128-byte stick), e.g. `Q = 40` = one full stick + 8. Work division splits the
-entry dim in whole sticks, so the last core iterates the whole last index stick,
-padding lanes included, and uses whatever those lanes hold as table rows. A
-padding lane holds whatever the index's producer left there (a device `arange`
+128-byte stick), e.g. `Q = 40` = one full stick + 8. If work division counted
+the entry dim in whole sticks, the last core would iterate the whole last index
+stick, padding lanes included, and use whatever those lanes hold as table rows.
+A padding lane holds whatever the index's producer left there (a device `arange`
 ramp continues past the logical end, for example), and an invalid row faults
 the card.
 
+The entry dim is the index tensor's stick dim, and it is the one stick dim whose
+cores may receive less than a stick. `adjust_it_space_for_sticks`
+([work_division.py](https://github.com/torch-spyre/torch-spyre/blob/main/torch_spyre/_inductor/work_division.py))
+leaves it in **elements** (unless another tensor also uses it as a stick), and
+`align_tensors_pure` takes the same element range as the basis of its split
+(`AlignmentInputs.index_tensors`). A split is a divisor of the logical entry
+count, so each core gets an equal slice and none iterates a padding lane. One
+index stick can spread over all cores (`Q = 32` over 32 cores is one entry
+each), and `Q = 40` splits 20 ways at 32 cores.
+
 `indirect_forbidden_split_syms`
 ([pass_utils.py](https://github.com/torch-spyre/torch-spyre/blob/main/torch_spyre/_inductor/pass_utils.py))
-therefore forbids a partial-last-stick entry dim outright, reading the index's
-logical count (`d.ranges`). A partial-stick gather or scatter stays on a single
-core: correct-but-serial rather than faulting.
-
-An unsplit entry dim has no per-core output base to stick-align, so the gather
-output keeps its logical entry extent. It used to be padded to the next index
-stick multiple for a stick-aligned split, and once that split was forbidden the
-padding only leaked out of the compiled graph: the returned tensor reported the
-padded `device_size` and failed the layout guard of every consumer compiled for
-a fresh tensor of the same shape. Relabeling the returned tensor cannot hide
-such padding, because device strides are contiguous over `device_size`:
-shrinking the padded entry dim moves every stick column after the first.
-
-Stick-aligned counts (a multiple of 32) are unaffected: the forbiddance never
-fires, and they split exactly as before.
+therefore only forbids the shared-table data dims.
 
 ## Detection: load side vs. store side
 
@@ -255,10 +251,10 @@ stickifies `d0` to `ceil(5 / 32) = 1` stick.
 | Destination | per-core column base pinned, all cores write columns `[0,2)` | shared at base 0, row from `IndirectAccess` |
 | Result | wrong / backend abort | correct (serial — index too small to split) |
 
-In both cases parallelism is set by the index size in sticks: for a 1-D index,
-planner selects largest legal divisor of `ceil(Q / 32)` within `SENCORES`
-(`Q = 256 → 8` sticks → 8 cores; a partial `Q = 40` stays on 1 core;
-`SENCORES = 6` rounds 8 sticks down to 4). A spatial non-stick index
+In both cases parallelism is set by the index size in entries: for a 1-D index,
+planner selects the largest legal divisor of `Q` within `SENCORES`
+(`Q = 256` → 32 cores at `SENCORES = 32`; `Q = 40` → 20; `SENCORES = 6`
+rounds 256 entries down to 4). A spatial non-stick index
 dimension splits directly. A small index (the scatter `Q = 5` here) runs
 correct-but-serial.
 
@@ -274,28 +270,3 @@ correct-but-serial.
   accumulate=True)` are left on a single core because a multi-core split would
   need atomic accumulate to stay correct under duplicate indices. Enabling them
   requires backend atomic-add support.
-
-* **A partial-last-stick index runs on one core.** An entry count that is not a
-  multiple of 32 keeps its entry dim unsplit (see
-  [section 3](#3-keep-a-partial-last-stick-entry-dim-on-one-core)). Splitting it
-  would need the last core to iterate a shorter slice than the others, which the
-  per-core iteration cannot express.
-
-* **Multi-index scatter is not divided.** When the destination index is built
-  from more than one index tensor, `_build_indirect_store_subs` cannot
-  unambiguously map each indirect symbol to its source buffer, so it returns no
-  subs and the op stays unsplit (correct, serial).
-
-## Implementation
-
-| File | Change |
-|---|---|
-| `_inductor/pass_utils.py` | indirect load/store discovery; partial-stick helpers; shared-table and partial-stick detection (`indirect_forbidden_split_syms`); overwrite-scatter entry detection (`indirect_store_entry_syms`); `first_non_indirect_read_index` |
-| `_inductor/work_division_constraints.py` | `indirect_access_split_domains` maps hard indirect restrictions to `allowed_splits={symbol: {1}}` |
-| `_inductor/work_division.py` | consumes generic legal split domains; `prioritize_indirect_scatter_dimensions` promotes overwrite-scatter entry dims; split encoding and recovery use direct-read reference |
-| `_inductor/spyre_kernel.py` | non-indirect read index in `create_op_spec` |
-
-## See also
-
-* [Work Division Planning](work_division_planning.md) — the two-pass planner
-  this builds on.

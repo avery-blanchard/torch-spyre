@@ -1026,6 +1026,9 @@ class AlignmentInputs:
     repeat_info: dict[sympy.Symbol, dict]
     concrete_ranges: dict[sympy.Symbol, int | float]
     restored_ranges: dict[sympy.Symbol, sympy.Expr | int | float]
+    # Positions in ``tensors`` of indirect-access index tensors. Their stick var
+    # may be split below a stick, so its work division is counted in elements.
+    index_tensors: frozenset[int] = frozenset()
 
 
 class UnalignedStickSplit(Unsupported):
@@ -1062,6 +1065,7 @@ def build_alignment_inputs(
     tensors: list[Dict[str, list[sympy.Expr]]],
     indirect_sizes: "dict[sympy.Symbol, int] | None" = None,
     repeat_info: "dict[sympy.Symbol, dict] | None" = None,
+    index_tensors: "frozenset[int] | None" = None,
 ) -> AlignmentInputs:
     """Snapshot explicit inputs for a repeatable, side-effect-free alignment."""
 
@@ -1096,6 +1100,7 @@ def build_alignment_inputs(
         },
         concrete_ranges=concrete_ranges,
         restored_ranges=restored_ranges,
+        index_tensors=frozenset(index_tensors or ()),
     )
 
 
@@ -1168,6 +1173,17 @@ def align_tensors_pure(
         all_terms.append(terms)
 
     _synthetic_var_idx = len(new_vars)  # do not reuse synthetic vars after this point
+
+    # Stick vars of index tensors that no other tensor uses as a stick. Their work
+    # division is counted in elements (see adjust_it_space_for_sticks), so a core
+    # may get a slice shorter than a stick, down to one stick over all cores.
+    element_split_vars = {
+        stick_dim[i] for i in inputs.index_tensors if stick_dim[i] is not None
+    } - {
+        stick_dim[i]
+        for i in range(len(stick_dim))
+        if i not in inputs.index_tensors and stick_dim[i] is not None
+    }
 
     # for each variable collect bounds (den and mod) for all terms involving variable
     # exclude the sick_size resulting from tiling the stick dimension
@@ -1262,7 +1278,7 @@ def align_tensors_pure(
             for v in reversed(remap[var]):
                 # Re-intersect the committed split against the basis work
                 # division used for this var.
-                if v == var and v in stick_dim:
+                if v == var and v in stick_dim and v not in element_split_vars:
                     # Stick var: stick count. The element range would drop a
                     # legal split when the size is not a multiple of it
                     # (e.g. gcd(2, 67) == 1).
@@ -1429,6 +1445,7 @@ def align_tensors(
     tensors: list[Dict[str, list[sympy.Expr]]],
     indirect_sizes: "dict[sympy.Symbol, int] | None" = None,
     repeat_info: "dict[sympy.Symbol, dict] | None" = None,
+    index_tensors: "frozenset[int] | None" = None,
 ) -> tuple[
     dict[sympy.Symbol, tuple[sympy.Expr, int]],
     list[dict[str, list]],
@@ -1437,7 +1454,9 @@ def align_tensors(
     """Build explicit alignment inputs, then run the pure implementation."""
 
     return align_tensors_pure(
-        build_alignment_inputs(iteration_space, tensors, indirect_sizes, repeat_info)
+        build_alignment_inputs(
+            iteration_space, tensors, indirect_sizes, repeat_info, index_tensors
+        )
     )
 
 

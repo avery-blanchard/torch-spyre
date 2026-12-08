@@ -5353,6 +5353,41 @@ class TestIndirectAccessSplitDomains(unittest.TestCase):
         self.assertEqual(result.allowed_splits, {})
 
 
+class TestIndexTensorStickSplit(unittest.TestCase):
+    """An index tensor's stick var stays in elements so a core can take less
+    than a stick of it; every other stick var is still counted in sticks."""
+
+    def setUp(self):
+        self.q, self.d = _isym("q"), _isym("d")
+        self.it_space = {self.q: 32, self.d: 64}
+
+    def _deps(self, gathered):
+        idx = _tensor_dep("idx", (32,), (self.q,), dtype=torch.int32)
+        if gathered:
+            table = _tensor_dep("table", (128, 64), (_isym("r"), self.d))
+            table.device_coords = [IndirectAccess(sympy.Symbol("idx")), self.d]
+        else:
+            table = _tensor_dep("table", (32, 64), (self.q, self.d))
+        out = _tensor_dep("out", (32, 64), (self.q, self.d))
+        return [idx, table], out
+
+    def test_index_stick_var_stays_in_elements(self):
+        inputs, out = self._deps(gathered=True)
+        adjusted, stick_vars = adjust_it_space_for_sticks(self.it_space, inputs + [out])
+        # One 32-entry index stick: 32 entries, so up to 32 cores.
+        self.assertEqual(adjusted[self.q], 32)
+        self.assertNotIn(self.q, stick_vars)
+        # The value stick var is still counted in sticks.
+        self.assertEqual(adjusted[self.d], 1)
+        self.assertEqual(stick_vars[self.d], 64)
+
+    def test_control_without_indirect_access_counts_sticks(self):
+        inputs, out = self._deps(gathered=False)
+        adjusted, stick_vars = adjust_it_space_for_sticks(self.it_space, inputs + [out])
+        self.assertEqual(adjusted[self.q], 1)
+        self.assertIn(self.q, stick_vars)
+
+
 class TestDecodeWeightDelivery(unittest.TestCase):
     """Weight delivery for small-M decode matmuls, against the measured sweep.
 

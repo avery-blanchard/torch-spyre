@@ -67,6 +67,7 @@ from .pass_utils import (
     build_operation_alignment_inputs,
     concretize_expr,
     device_coordinates,
+    index_tensor_names,
     indirect_forbidden_split_syms,
     is_restickify_coords,
     op_read_writes,
@@ -335,11 +336,15 @@ def aligned_ownership_split_domains(
     accesses = [
         AlignmentAccess(td.layout.device_layout, td.dep.index) for td in tensor_deps
     ]
+    index_names = index_tensor_names(tensor_deps)
     try:
         alignment_inputs = build_operation_alignment_inputs(
             ctx.it_space,
             accesses,
             {symbol: (extent, 1) for symbol, extent in ctx.it_space.items()},
+            index_tensors=frozenset(
+                i for i, td in enumerate(tensor_deps) if td.dep.name in index_names
+            ),
         )
         _, _, segments = align_tensors_pure(alignment_inputs)
     except Exception:

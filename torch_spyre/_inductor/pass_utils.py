@@ -2146,6 +2146,7 @@ def build_operation_alignment_inputs(
     *,
     indirect_sizes: "dict[sympy.Symbol, int] | None" = None,
     repeat_info: "dict[sympy.Symbol, dict] | None" = None,
+    index_tensors: "frozenset[int] | None" = None,
 ) -> AlignmentInputs:
     """Build the complete, immutable input to tensor alignment.
 
@@ -2194,6 +2195,7 @@ def build_operation_alignment_inputs(
         tensors,
         resolved_indirect_sizes,
         repeat_snapshot,
+        index_tensors,
     )
 
 
@@ -2302,40 +2304,29 @@ def shared_indirect_data_syms(op: "ComputedBuffer") -> set[Symbol]:
     return syms
 
 
+def index_tensor_names(tensor_deps: "Sequence[Any]") -> set[str]:
+    """Names of tensors that other deps reference through an ``IndirectAccess``."""
+    names: set[str] = set()
+    for td in tensor_deps:
+        for coord in td.device_coords:
+            if not hasattr(coord, "atoms"):
+                continue
+            for node in coord.atoms(IndirectAccess):
+                names.add(str(node.args[0]))
+    return names
+
+
 def indirect_forbidden_split_syms(op: "ComputedBuffer") -> set[Symbol]:
     """Iteration dims that must not be core-split for an indirect op.
 
-    1. **Shared-table data dims** — the non-row dims of a shared gather/scatter
-       table must not advance per core (all cores share the same base address).
+    Shared-table data dims: the non-row dims of a shared gather/scatter table
+    must not advance per core (all cores share the same base address).
 
-    2. **Partial-last-stick entry dims** — an index-entry dim whose count is not
-       a whole number of index sticks stays on one core, for gathers and
-       scatters alike. Work division splits the entry dim in whole index
-       sticks, so the last core would iterate the padding lanes of the index's
-       last stick and use whatever they hold as rows; an invalid value faults
-       the card.
+    An index-entry dim is not forbidden. Work division counts it in elements, so
+    a split divides the logical entry count and no core iterates the padding
+    lanes of the index's last stick (see ``adjust_it_space_for_sticks``).
     """
-    syms = shared_indirect_data_syms(op)  # (1)
-
-    # (2) keys off the index's logical entry count (d.ranges[stick_var]).
-    subs = indirect_access_subs_from_op(op)
-    index_names = {e.args[0].name for e in subs.values() if e.args}
-    for d in op_read_writes(op).reads:
-        if not (isinstance(d, MemoryDep) and d.name in index_names):
-            continue
-        layout = _fixed_read_layout(V.graph.get_buffer(d.name))
-        stick_expr = device_coordinates(layout.device_layout, d, None)[-1]
-        if len(stick_expr.free_symbols) != 1:
-            continue
-        stick_var = next(iter(stick_expr.free_symbols))
-        eps = layout.device_layout.elems_per_stick()
-        partial = (
-            stick_var in d.ranges and concretize_expr(d.ranges[stick_var]) % eps != 0
-        )
-        if partial:
-            syms.add(stick_var)
-
-    return syms
+    return shared_indirect_data_syms(op)
 
 
 def indirect_store_entry_syms(

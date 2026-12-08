@@ -328,6 +328,28 @@ class TestCoordinates(TestCase):
             self.assertEqual(iteration_space[high_var][0], 32)
             self.assertTrue(all(size > 0 for size in tensors[0]["size"]))
 
+    def test_align_tensors_index_tensor_stick_splits_below_a_stick(self):
+        """An index tensor's stick var keeps a split finer than its stick count.
+
+        128 int32 entries are 4 sticks, so a 32-way split is 4 entries per
+        core. Without ``index_tensors`` the split is cut back to the stick
+        count.
+        """
+        entry = sympy.Symbol("entry", integer=True, nonnegative=True)
+        tensors = [
+            {
+                "size": [4, 32],
+                "coordinates": [sympy.floor(entry / 32), sympy.Mod(entry, 32)],
+            }
+        ]
+        space, _, _ = align_tensors({entry: (128, 32)}, tensors)
+        self.assertEqual(space[entry], (128, 4))
+
+        space, _, _ = align_tensors(
+            {entry: (128, 32)}, tensors, index_tensors=frozenset({0})
+        )
+        self.assertEqual(space[entry], (128, 32))
+
     def test_align_tensors_rejects_internal_boundary_inside_stick(self):
         """A peer's factorization must not split an int32 physical stick."""
         entry, head, width = sympy.symbols(

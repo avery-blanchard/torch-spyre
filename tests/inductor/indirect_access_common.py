@@ -582,30 +582,26 @@ class IndirectAccessTestCase(InductorTestCase):
         For a gather `out = x[i]` or overwrite-scatter `dest[i] = src`, the
         planner MUST split the index/entry dim (c0) and MUST NOT split the
         value-table / destination data dim (c1). The entry dim is the index
-        tensor's stick dim, so it splits in whole 32-entry sticks: the split is
-        the planner's ``core_split`` -- the largest divisor of the stick count
-        that does not exceed SENCORES (so it always divides evenly, and a
-        non-power-of-two core count like 6 rounds down to the nearest divisor,
-        e.g. 8 sticks over 6 cores -> 4). c1 always stays 1. Skips at
-        sencores=1. Partial-stick entry counts use ``assert_entry_dim_unsplit``.
-
-        For power-of-two stick counts and core counts (the historical sweep)
-        ``core_split`` equals ``min(sencores, sticks)`` -- this generalises it to
-        the odd stick counts (6, 7, ...) and odd core counts the padded / 6-core
-        variants introduce.
+        tensor's stick dim, the one stick dim a core may receive less than a
+        stick of, so it splits in elements: the split is the planner's
+        ``core_split`` -- the largest divisor of the logical entry count that
+        does not exceed SENCORES (so it always divides evenly, a partial last
+        stick is split on its logical count, and one index stick can spread
+        over all cores). c1 always stays 1. Skips at sencores=1.
         """
         from torch_spyre._inductor import config
 
         n = config.sencores
         if n == 1:
             self.skipTest("no work division at sencores=1")
-        sticks = -(-index_size // self.INDEX_ELEMS_PER_STICK)  # ceil division
-        expected = max(divisor for divisor in range(1, n + 1) if sticks % divisor == 0)
+        expected = max(
+            divisor for divisor in range(1, n + 1) if index_size % divisor == 0
+        )
         self.assertIn(
             f"sympify('c0'): (sympify('{index_size}'), {expected})",
             code,
             f"index/entry dim {index_size} must split by {expected} at {n} cores "
-            f"(largest divisor of {sticks} sticks not exceeding {n})",
+            f"(largest divisor of {index_size} entries not exceeding {n})",
         )
         self.assertIn(
             f"sympify('c1'): (sympify('{data_size}'), 1)",
@@ -613,31 +609,6 @@ class IndirectAccessTestCase(InductorTestCase):
             f"data dim {data_size} must stay unsplit (split=1) at {n} cores; "
             "splitting a shared table/destination dim silently corrupts results",
         )
-
-    def assert_entry_dim_unsplit(self, code, index_size, data_size=None):
-        """Assert the index/entry dim is NOT core-split at the current SENCORES.
-
-        An entry count that is a partial last index stick must stay on one core:
-        a split would have the last core read the padding lanes of the index's
-        last stick as rows. Planning blocks that split before wrapper emission,
-        so the wrapper and the device agree on it.
-        """
-        from torch_spyre._inductor import config
-
-        n = config.sencores
-        if n == 1:
-            self.skipTest("no work division at sencores=1")
-        self.assertIn(
-            f"sympify('c0'): (sympify('{index_size}'), 1)",
-            code,
-            f"partial-stick entry dim {index_size} must stay unsplit at {n} cores",
-        )
-        if data_size is not None:
-            self.assertIn(
-                f"sympify('c1'): (sympify('{data_size}'), 1)",
-                code,
-                f"data dim {data_size} must stay unsplit at {n} cores",
-            )
 
     # -- Dimension naming helpers ----------------------------------------
     def name_dims(self, tensor, dims: dict):

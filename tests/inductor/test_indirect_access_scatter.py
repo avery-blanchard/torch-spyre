@@ -2192,8 +2192,8 @@ class _ScatterMulticoreScenarios:
         self._stage_and_e2e(fn, *make(), expect=SCATTER_OP_SPEC)
 
     def test_work_division_entry_split_capped(self):
-        """Entry dim has only 8 sticks (Q=256): when SENCORES exceeds 8 the split
-        caps at 8 and must never spill onto the forbidden dest K dim."""
+        """Entry dim of Q=256 entries: the split divides the 256 entries (not its 8
+        sticks) and must never spill onto the forbidden dest K dim."""
 
         def make():
             # One destination row per entry (see test_work_division_entry_split_full).

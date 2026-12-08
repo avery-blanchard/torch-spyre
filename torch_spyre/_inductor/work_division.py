@@ -62,6 +62,7 @@ from .pass_utils import (
     PerCoreView,
     SchedNodeArg,
     concretize_expr,
+    index_tensor_names,
     device_coordinates,
     get_mem_deps_from_rw,
     input_layout_for_operation,
@@ -383,12 +384,19 @@ def adjust_it_space_for_sticks(
     is out of scope here. Raises ``Unsupported`` if any tensor's stick dim
     maps to a symbolic iteration variable.
 
+    The stick var of an index tensor (see :func:`index_tensor_names`) is left in
+    elements and omitted from the returned dict, unless another tensor also uses
+    it as a stick. Each core may then get a slice shorter than a stick.
+
     The original it_space is not mutated.
     """
 
     # Pass 1: find the largest elems_per_stick per stick variable.
     adjusted_space = dict(it_space)
     max_elems: dict[Symbol, int] = {}
+    index_names = index_tensor_names(tensor_deps)
+    index_stick_vars: set[Symbol] = set()
+    other_stick_vars: set[Symbol] = set()
     for td in tensor_deps:
         # Handle QFP8WT multi-dim stick
         if (
@@ -417,6 +425,10 @@ def adjust_it_space_for_sticks(
         stick_var = next(iter(stick_expr.free_symbols))
         if stick_var not in adjusted_space:
             continue
+        if td.dep.name in index_names:
+            index_stick_vars.add(stick_var)
+        else:
+            other_stick_vars.add(stick_var)
         stl = td.layout.device_layout
         elems_per_stick = stl.elems_per_stick()
         if stl.element_arrangement == ElementArrangement.DL16_TO_FP32:
@@ -425,6 +437,12 @@ def adjust_it_space_for_sticks(
             elems_per_stick *= 2
         if stick_var not in max_elems or elems_per_stick > max_elems[stick_var]:
             max_elems[stick_var] = elems_per_stick
+
+    # An index tensor's stick var may be split below a stick (even a single stick
+    # across all cores), so it stays in elements and is not a stick var for work
+    # division. Only when no other tensor uses it as a stick.
+    for stick_var in index_stick_vars - other_stick_vars:
+        max_elems.pop(stick_var, None)
 
     # Pass 2: adjust each variable once using the maximum.
     for stick_var, elems_per_stick in max_elems.items():

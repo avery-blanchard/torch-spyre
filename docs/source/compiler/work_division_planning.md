@@ -120,6 +120,13 @@ element counts to stick counts so core splits always align to stick
 boundaries. When tensors of different dtypes share a stick variable,
 the conversion uses the largest `elems_per_stick` across those tensors.
 
+The one exception is the stick variable of an indirect-access **index tensor**
+(the entry dim of a gather or scatter, see
+[indirect access work division](indirect_access_work_division.md)). It stays in
+elements, so a core may receive a slice shorter than a stick, down to one stick
+split across all cores. This holds only when no other tensor uses the variable as
+its stick.
+
 ### Per-core memory span (256 MB)
 
 Each Spyre core has a 256 MB limit on the memory span it can address.
@@ -133,7 +140,8 @@ If splits are not applied, a large tensor can violate this limit. The
 op's span floors are the minimum number of slices on the responsible
 iteration variables that bring the span back within range.
 For stick variables, valid slice counts are restricted to divisors of
-the stick count, so each core always receives a whole number of sticks.
+the stick count, so each core always receives a whole number of sticks
+(except an index tensor's stick variable, which splits on its element count).
 If the same iteration variable is a stick variable for one tensor and a
 span variable for another and no slice count satisfies both
 simultaneously, the compiler raises an error at compile time.

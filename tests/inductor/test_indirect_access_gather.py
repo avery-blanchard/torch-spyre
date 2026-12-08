@@ -79,7 +79,6 @@ from torch_spyre._C import (  # noqa: E402
 )
 from torch_spyre._inductor.constants import IDENTITY_OP, RESTICKIFY_OP  # noqa: E402
 from torch_spyre._inductor.op_spec import find_unimplemented  # noqa: E402
-from torch_spyre._inductor.work_division_constraints import ConstraintResult  # noqa: E402
 from utils_inductor import expects_raise, mock_backend_compiler
 
 
@@ -1133,9 +1132,9 @@ class _GatherMulticoreScenarios:
     # (c1 = K) -- splitting K makes every core read address 0 of the shared
     # table, silently returning wrong results. Shapes are chosen so the planner
     # *would* prefer K (its largest output-coordinate dim) if the guard were
-    # absent. Aligned c0 sizes split in whole sticks; partial-stick c0 sizes stay
-    # unsplit, since the last core would read the index's padding lanes as rows.
-    # c1 always stays unsplit.
+    # absent. c0 splits in elements, so sub-stick and partial-stick sizes split
+    # too (only divisors of the logical count, so no core reads the index's
+    # padding lanes as rows). c1 always stays unsplit.
     #
     # After the work-division check each scenario runs through the shared
     # _stage_and_e2e path (fresh inputs, since run_and_get_code has already
@@ -1165,8 +1164,8 @@ class _GatherMulticoreScenarios:
         self._stage_and_e2e(fn, *make(), expect=GATHER_OP_SPEC)
 
     def test_work_division_index_split_capped(self):
-        """Index dim has only 8 sticks (Q=256): when SENCORES exceeds 8 the split
-        caps at 8 and must never spill onto the forbidden K dim."""
+        """Index dim of Q=256 entries: the split divides the 256 entries (not its 8
+        sticks) and must never spill onto the forbidden K dim."""
 
         def make():
             x = torch.rand(128, 64, 256, dtype=torch.float16).to("spyre")
@@ -1193,11 +1192,10 @@ class _GatherMulticoreScenarios:
         self._stage_and_e2e(fn, *make(), expect=GATHER_OP_SPEC)
 
     # -- stick-aligned vs partial-last-stick index-entry counts -----------
-    # The index-entry dim is the index tensor's stick dim, so an aligned count
-    # can split in whole 32-entry sticks. A partial last stick is padded during
-    # restickify and must stay unsplit. SuperDSC historically forced that split
-    # to one only after wrapper emission; the planning constraint now makes the
-    # wrapper and the executed mapping agree.
+    # The index-entry dim is the index tensor's stick dim, the one stick dim a
+    # core may get less than a stick of. It splits on the logical entry count, so
+    # a partial last stick is split like any other count and no core iterates
+    # the padding lanes.
 
     def test_work_division_index_split_aligned_six_sticks(self):
         """Stick-aligned index with exactly 6 sticks (P=192): a non-power-of-two
@@ -1218,7 +1216,7 @@ class _GatherMulticoreScenarios:
 
     def test_work_division_index_split_partial_stick(self):
         """Non-stick-aligned index (P=40 = one full stick + a partial second):
-        the entry dim stays on one core."""
+        the entry dim splits on its 40 logical entries, never into padding."""
 
         def make():
             x = torch.rand(128, 64, 256, dtype=torch.float16).to("spyre")
@@ -1227,11 +1225,11 @@ class _GatherMulticoreScenarios:
 
         fn = self._gather_fn
         _, source_codes = run_and_get_code(torch.compile(fn, dynamic=False), *make())
-        self.assert_entry_dim_unsplit(source_codes[0], index_size=40, data_size=64)
+        self.assert_indexed_dim_split(source_codes[0], index_size=40, data_size=64)
         self._stage_and_e2e(fn, *make(), expect=GATHER_OP_SPEC)
 
     def test_work_division_index_split_partial_stick_mid(self):
-        """A larger partial-stick index (P=250) also stays unsplit."""
+        """A larger partial-stick index (P=250) splits on its logical count."""
 
         def make():
             x = torch.rand(128, 64, 256, dtype=torch.float16).to("spyre")
@@ -1240,11 +1238,11 @@ class _GatherMulticoreScenarios:
 
         fn = self._gather_fn
         _, source_codes = run_and_get_code(torch.compile(fn, dynamic=False), *make())
-        self.assert_entry_dim_unsplit(source_codes[0], index_size=250, data_size=64)
+        self.assert_indexed_dim_split(source_codes[0], index_size=250, data_size=64)
         self._stage_and_e2e(fn, *make(), expect=GATHER_OP_SPEC)
 
     def test_work_division_index_split_partial_stick_full(self):
-        """A full-scale partial-stick index (P=1000) also stays unsplit."""
+        """A full-scale partial-stick index (P=1000) splits on its logical count."""
 
         def make():
             x = torch.rand(128, 64, 256, dtype=torch.float16).to("spyre")
@@ -1253,32 +1251,23 @@ class _GatherMulticoreScenarios:
 
         fn = self._gather_fn
         _, source_codes = run_and_get_code(torch.compile(fn, dynamic=False), *make())
-        self.assert_entry_dim_unsplit(source_codes[0], index_size=1000, data_size=64)
+        self.assert_indexed_dim_split(source_codes[0], index_size=1000, data_size=64)
         self._stage_and_e2e(fn, *make(), expect=GATHER_OP_SPEC)
 
-    def test_work_division_partial_stick_unsplit_by_indirect_rule(self):
-        """The indirect-access rule alone keeps a partial-stick entry dim unsplit.
-
-        The planner sees a gather's only direct input, the index, whose stick dim
-        differs from the output's, so the restickify-padding rule also blocks the
-        dim. With that rule disabled the entry dim must still stay on one core.
-        """
+    def test_work_division_single_index_stick_splits_below_a_stick(self):
+        """One index stick (P=32 int32 entries) splits across cores in slices
+        shorter than a stick. The index tensor's stick dim is the only stick
+        dim a core may receive a part of."""
 
         def make():
             x = torch.rand(128, 64, 256, dtype=torch.float16).to("spyre")
-            i = (torch.arange(40) % 128).int().to("spyre")
+            i = (torch.arange(32) % 128).int().to("spyre")
             return x, i
 
-        no_restickify_rule = patch(
-            "torch_spyre._inductor.work_division_constraints."
-            "restickify_padding_blocked_vars",
-            return_value=ConstraintResult(),
-        )
-        with no_restickify_rule:
-            _, source_codes = run_and_get_code(
-                torch.compile(self._gather_fn, dynamic=False), *make()
-            )
-        self.assert_entry_dim_unsplit(source_codes[0], index_size=40, data_size=64)
+        fn = self._gather_fn
+        _, source_codes = run_and_get_code(torch.compile(fn, dynamic=False), *make())
+        self.assert_indexed_dim_split(source_codes[0], index_size=32, data_size=64)
+        self._stage_and_e2e(fn, *make(), expect=GATHER_OP_SPEC)
 
     # -- index padding: lanes past the index length are never dereferenced --
     def _gather_with_index_padding(self, dtype, pad):

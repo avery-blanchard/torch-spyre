@@ -2729,6 +2729,13 @@ def simplify_op_spec(
         # with the first operand's stick count, so the split and LX placement survive.
         _adjust_for_staggered_ea(op_spec)
 
+    # Coordinates still hold raw indirect symbols here (the substitution runs
+    # after alignment), so name the index tensors from the substitutions.
+    index_names = {
+        str(node.args[0])
+        for expr in (indirect_access_subs or {}).values()
+        for node in expr.atoms(IndirectAccess)
+    }
     new_op_space_splits, new_tensors, work_division_remap = align_tensors(
         op_spec.iteration_space,
         [
@@ -2737,6 +2744,11 @@ def simplify_op_spec(
         ],
         indirect_sizes,
         repeat_info=repeat_info,
+        index_tensors=frozenset(
+            i
+            for i, arg in enumerate(op_spec.args)
+            if getattr(arg, "name", "") in index_names
+        ),
     )
     op_spec.iteration_space = new_op_space_splits
 
